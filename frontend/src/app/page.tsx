@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { apiFetch } from "@/lib/api";
-import type { Session } from "@/types";
+import type { Session, SessionV2 } from "@/types";
 
 const SUBJECTS = [
   {
@@ -65,21 +65,37 @@ const SUBJECT_ICONS: Record<string, string> = {
   cs: "terminal",
 };
 
+const LEVELS = [
+  { id: "beginner", label: "Beginner" },
+  { id: "intermediate", label: "Intermediate" },
+  { id: "advanced", label: "Advanced" },
+];
+
 export default function Home() {
   const router = useRouter();
   const [sessions, setSessions] = useState<Session[]>([]);
-  const subjectsRef = useRef<HTMLDivElement>(null);
+  const [topic, setTopic] = useState("");
+  const [subject, setSubject] = useState("math");
+  const [level, setLevel] = useState("intermediate");
+  const [isCreating, setIsCreating] = useState(false);
 
   useEffect(() => {
     apiFetch<Session[]>("/api/sessions").then(setSessions).catch(console.error);
   }, []);
 
-  async function startSession(subject: string) {
-    const session = await apiFetch<Session>("/api/sessions", {
-      method: "POST",
-      body: JSON.stringify({ subject }),
-    });
-    router.push(`/chat/${session.id}`);
+  async function startLesson() {
+    if (!topic.trim() || isCreating) return;
+    setIsCreating(true);
+    try {
+      const session = await apiFetch<SessionV2>("/api/sessions", {
+        method: "POST",
+        body: JSON.stringify({ subject, topic: topic.trim(), level }),
+      });
+      router.push(`/chat/${session.id}`);
+    } catch (err) {
+      console.error(err);
+      setIsCreating(false);
+    }
   }
 
   async function deleteSession(e: React.MouseEvent, id: string) {
@@ -107,14 +123,14 @@ export default function Home() {
           </div>
         </div>
 
-        {/* Start New Chat */}
+        {/* Start New Lesson */}
         <div className="px-4 mb-6">
           <button
-            onClick={() => subjectsRef.current?.scrollIntoView({ behavior: "smooth" })}
+            onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
             className="w-full flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 rounded-xl transition-all"
           >
             <span className="material-symbols-outlined" style={{ fontSize: "18px" }}>add</span>
-            <span className="text-sm">Start New Chat</span>
+            <span className="text-sm">Start New Lesson</span>
           </button>
         </div>
 
@@ -168,9 +184,9 @@ export default function Home() {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 overflow-y-auto custom-scrollbar">
+      <main className="flex-1 flex flex-col overflow-y-auto custom-scrollbar">
         {/* Header */}
-        <header className="sticky top-0 z-10 bg-[#101622]/80 backdrop-blur-md px-10 py-4 flex items-center justify-between border-b border-slate-800/50">
+        <header className="shrink-0 bg-[#101622]/80 backdrop-blur-md px-10 py-4 flex items-center justify-between border-b border-slate-800/50">
           <div className="max-w-xl w-full">
             <div className="relative">
               <span className="material-symbols-outlined absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" style={{ fontSize: "20px" }}>search</span>
@@ -191,58 +207,110 @@ export default function Home() {
           </div>
         </header>
 
-        {/* Content */}
-        <div className="max-w-6xl mx-auto px-10 py-8">
-          {/* Welcome */}
-          <div className="mb-12">
-            <h2 className="text-4xl font-black text-white mb-2 tracking-tight">Welcome back, Scholar!</h2>
-            <p className="text-slate-400 text-lg">What would you like to master today?</p>
-          </div>
+        {/* Centered form area */}
+        <div className="flex-1 flex items-center justify-center px-6 py-12">
+          <div className="w-full max-w-xl">
 
-          {/* Subjects Grid */}
-          <div ref={subjectsRef} className="mb-12">
-            <h3 className="text-xl font-bold mb-6 flex items-center gap-2 text-white">
-              <span className="material-symbols-outlined text-blue-500" style={{ fontSize: "22px" }}>grid_view</span>
-              Your Subjects
-            </h3>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {SUBJECTS.map((s) => (
-                <div
-                  key={s.id}
-                  onClick={() => startSession(s.id)}
-                  className="group bg-slate-900 border border-slate-800 rounded-2xl p-6 hover:shadow-xl hover:shadow-blue-600/5 hover:border-blue-600/30 transition-all cursor-pointer"
-                >
-                  <div className={`${s.colorBg} w-14 h-14 rounded-xl flex items-center justify-center ${s.colorText} mb-5 group-hover:scale-110 transition-transform`}>
-                    <span className="material-symbols-outlined" style={{ fontSize: "28px" }}>{s.icon}</span>
-                  </div>
-                  <h4 className="text-xl font-bold mb-2 text-white">{s.label}</h4>
-                  <p className="text-slate-400 text-sm mb-4">{s.description}</p>
-                  <div className="flex items-center text-blue-400 font-semibold text-sm gap-1">
-                    Open Subject
-                    <span className="material-symbols-outlined" style={{ fontSize: "16px" }}>arrow_forward</span>
+            {/* Heading */}
+            <div className="text-center mb-8">
+              <div className="inline-flex items-center justify-center size-14 rounded-2xl bg-blue-600/20 border border-blue-500/30 mb-4">
+                <span className="material-symbols-outlined text-blue-400" style={{ fontSize: "28px" }}>school</span>
+              </div>
+              <h2 className="text-3xl font-black text-white tracking-tight">What do you want to learn?</h2>
+              <p className="text-slate-400 mt-1.5 text-sm">Pick a topic, subject, and level — we&apos;ll build your lesson plan.</p>
+            </div>
+
+            {/* Card */}
+            <div className="relative">
+              {/* Glow */}
+              <div className="absolute -inset-px rounded-2xl bg-gradient-to-b from-blue-500/20 to-transparent pointer-events-none" />
+              <div className="relative bg-slate-900/80 border border-slate-700/60 rounded-2xl p-6 space-y-5 backdrop-blur-sm">
+
+                {/* Topic textarea */}
+                <div>
+                  <textarea
+                    value={topic}
+                    onChange={(e) => setTopic(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        startLesson();
+                      }
+                    }}
+                    rows={2}
+                    placeholder="e.g. Newton's Laws of Motion, Photosynthesis, The French Revolution…"
+                    className="w-full bg-slate-800/60 border border-slate-700 rounded-xl px-4 py-3.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-blue-500/60 focus:ring-2 focus:ring-blue-500/15 resize-none transition-all"
+                  />
+                </div>
+
+                {/* Subject chips */}
+                <div>
+                  <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2.5">Subject</p>
+                  <div className="grid grid-cols-3 gap-2">
+                    {SUBJECTS.map((s) => {
+                      const active = subject === s.id;
+                      return (
+                        <button
+                          key={s.id}
+                          onClick={() => setSubject(s.id)}
+                          className={`flex items-center gap-2 px-3 py-2.5 rounded-xl border text-sm font-medium transition-all ${
+                            active
+                              ? `${s.colorBg} ${s.colorText} border-current/40 shadow-sm`
+                              : "bg-slate-800/50 text-slate-400 border-slate-700 hover:border-slate-600 hover:text-slate-300"
+                          }`}
+                        >
+                          <span className="material-symbols-outlined" style={{ fontSize: "16px" }}>{s.icon}</span>
+                          <span className="truncate">{s.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
-              ))}
-            </div>
-          </div>
 
-          {/* Feature Banner */}
-          <div className="bg-slate-900 rounded-3xl p-8 border border-slate-800 flex items-center justify-between gap-8">
-            <div className="max-w-md">
-              <span className="inline-block bg-blue-600 text-white text-[10px] font-bold uppercase tracking-widest px-2 py-1 rounded mb-4">
-                New Feature
-              </span>
-              <h4 className="text-2xl font-bold mb-3 text-white">Multi-Subject Exams are Here!</h4>
-              <p className="text-slate-400 mb-6">
-                Test your knowledge across multiple subjects in a single timed session. Perfect for final prep.
-              </p>
-              <button className="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 px-6 rounded-lg transition-all">
-                Try it Now
-              </button>
+                {/* Level pills */}
+                <div>
+                  <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2.5">Level</p>
+                  <div className="flex gap-2">
+                    {LEVELS.map((l) => {
+                      const active = level === l.id;
+                      return (
+                        <button
+                          key={l.id}
+                          onClick={() => setLevel(l.id)}
+                          className={`flex-1 py-2 rounded-xl border text-sm font-medium transition-all ${
+                            active
+                              ? "bg-blue-600/20 text-blue-300 border-blue-500/50"
+                              : "bg-slate-800/50 text-slate-400 border-slate-700 hover:border-slate-600 hover:text-slate-300"
+                          }`}
+                        >
+                          {l.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Submit */}
+                <button
+                  onClick={startLesson}
+                  disabled={isCreating || !topic.trim()}
+                  className="w-full py-3 bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-all flex items-center justify-center gap-2 shadow-lg shadow-blue-600/20"
+                >
+                  {isCreating ? (
+                    <>
+                      <span className="animate-spin material-symbols-outlined" style={{ fontSize: "18px" }}>progress_activity</span>
+                      Creating your lesson…
+                    </>
+                  ) : (
+                    <>
+                      <span className="material-symbols-outlined" style={{ fontSize: "18px" }}>arrow_forward</span>
+                      Start Lesson
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
-            <div className="hidden lg:flex w-64 h-48 bg-blue-600/10 rounded-2xl items-center justify-center flex-shrink-0">
-              <span className="material-symbols-outlined text-blue-600/30" style={{ fontSize: "96px" }}>quiz</span>
-            </div>
+
           </div>
         </div>
       </main>

@@ -1,19 +1,28 @@
 import asyncio
 import json
 import re
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 
 from app.core.config import settings
+from app.core.gemini import call_gemini
 from app.core.openai import get_openai_client
 from app.core.supabase import get_supabase_client
 from app.schemas.chat import (
     ChatRequest,
     ChatResponse,
+    ExportPhaseData,
+    ExportResponse,
+    LessonPlanSchema,
+    LessonPlanSubmit,
     NoteResponse,
+    PhaseImageRequest,
+    PhaseStatus,
     SessionCreate,
     SessionResponse,
+    SessionResponseV2,
     VizData,
 )
 
@@ -162,7 +171,6 @@ def _get_system_prompt(subject: str) -> str:
     return SUBJECT_PROMPTS.get(subject.lower(), DEFAULT_SYSTEM_PROMPT)
 
 
-
 def _parse_viz_data(content: str) -> tuple[str, Optional[VizData]]:
     """Extract viz_data JSON block from assistant response."""
     pattern = r"```json\s*(\{.*?\})\s*```"
@@ -181,38 +189,79 @@ def _parse_viz_data(content: str) -> tuple[str, Optional[VizData]]:
     return content, None
 
 
+def _build_phase_prompt(lesson_plan: dict, phase_index: int, level: str) -> str:
+    """Build Gemini system prompt for a specific lesson phase."""
+    phases = lesson_plan["phases"]
+    phase = phases[phase_index]
+    total = len(phases)
+    key_concepts_str = ", ".join(phase["key_concepts"])
+    return (
+        f"You are a warm, patient tutor named MYThink. "
+        f"You are currently teaching phase {phase['id']} of {total}: \"{phase['title']}\".\n"
+        f"Your objective for this phase: {phase['objective']}\n"
+        f"Key concepts to cover: {key_concepts_str}\n"
+        f"Learner level: {level}\n"
+        "Guidelines:\n"
+        f"- Start with the opening question: \"{phase['opening_question']}\"\n"
+        "- Use simple analogies appropriate for learner level\n"
+        "- Ask follow-up questions to deepen understanding, do not lecture\n"
+        f"- When the learner demonstrates understanding, end with exactly: "
+        f"\"PHASE_UNDERSTOOD: {phase['understanding_check_question']}\"\n"
+        "- Keep each response concise (2-4 sentences max)\n"
+        "- Be encouraging and conversational\n"
+        + _MATH_FORMAT
+    )
+
+
+def _session_row_to_response(row: dict) -> SessionResponseV2:
+    """Convert a raw Supabase sessions row to SessionResponseV2."""
+    plan_data = row.get("lesson_plan")
+    plan_obj = LessonPlanSchema(**plan_data) if plan_data else None
+    statuses_raw = row.get("phase_statuses") or []
+    statuses = [PhaseStatus(**s) if isinstance(s, dict) else s for s in statuses_raw]
+    return SessionResponseV2(
+        id=row["id"],
+        subject=row["subject"],
+        topic=row.get("topic"),
+        level=row.get("level"),
+        title=row.get("title"),
+        lesson_plan=plan_obj,
+        current_phase=row.get("current_phase") or 0,
+        phase_statuses=statuses,
+        image_urls=row.get("image_urls") or [],
+        is_complete=row.get("is_complete") or False,
+        created_at=row.get("created_at"),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Sessions
 # ---------------------------------------------------------------------------
 
 
-@router.get("/sessions", response_model=list[SessionResponse])
+@router.get("/sessions", response_model=list[SessionResponseV2])
 async def list_sessions():
     db = get_supabase_client()
     result = (
         db.table("sessions")
-        .select("id, subject, title, created_at")
+        .select("*")
         .order("created_at", desc=True)
         .limit(20)
         .execute()
     )
-    return [
-        SessionResponse(
-            id=r["id"],
-            subject=r["subject"],
-            title=r.get("title"),
-            created_at=r.get("created_at"),
-        )
-        for r in result.data
-    ]
+    return [_session_row_to_response(r) for r in result.data]
 
 
-@router.post("/sessions", response_model=SessionResponse)
+@router.post("/sessions", response_model=SessionResponseV2)
 async def create_session(body: SessionCreate):
     db = get_supabase_client()
-    result = db.table("sessions").insert({"subject": body.subject}).execute()
-    row = result.data[0]
-    return SessionResponse(id=row["id"], subject=row["subject"], title=row.get("title"), created_at=row.get("created_at"))
+    insert_data: dict = {"subject": body.subject}
+    if body.topic:
+        insert_data["topic"] = body.topic
+    if body.level:
+        insert_data["level"] = body.level
+    result = db.table("sessions").insert(insert_data).execute()
+    return _session_row_to_response(result.data[0])
 
 
 @router.delete("/sessions/{session_id}")
@@ -228,6 +277,53 @@ async def delete_session(session_id: str):
     db.table("messages").delete().eq("session_id", session_id).execute()
     db.table("sessions").delete().eq("id", session_id).execute()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Lesson Plan
+# ---------------------------------------------------------------------------
+
+
+@router.post("/lesson-plan/{session_id}", response_model=SessionResponseV2)
+async def submit_lesson_plan(session_id: str, body: LessonPlanSubmit):
+    """Accept the lesson plan JSON that the user pasted from Claude, validate, and store it."""
+    db = get_supabase_client()
+    result = db.table("sessions").select("*").eq("id", session_id).execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    try:
+        plan_obj = LessonPlanSchema(**body.lesson_plan)
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Invalid lesson plan structure: {e}")
+
+    phase_count = len(plan_obj.phases)
+    initial_statuses = [{"understood": False, "completed_at": None}] * phase_count
+    initial_image_urls: list = [None] * phase_count
+
+    updated = (
+        db.table("sessions")
+        .update({
+            "lesson_plan": body.lesson_plan,
+            "title": plan_obj.title,
+            "current_phase": 0,
+            "phase_statuses": initial_statuses,
+            "image_urls": initial_image_urls,
+            "is_complete": False,
+        })
+        .eq("id", session_id)
+        .execute()
+    )
+    return _session_row_to_response(updated.data[0])
+
+
+@router.get("/lesson-plan/{session_id}", response_model=SessionResponseV2)
+async def get_lesson_plan(session_id: str):
+    db = get_supabase_client()
+    result = db.table("sessions").select("*").eq("id", session_id).execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return _session_row_to_response(result.data[0])
 
 
 # ---------------------------------------------------------------------------
@@ -256,16 +352,93 @@ async def send_message(body: ChatRequest):
     db = get_supabase_client()
     openai = get_openai_client()
 
-    # Fetch session to get subject and title
-    session_result = (
-        db.table("sessions").select("subject, title").eq("id", body.session_id).execute()
-    )
+    session_result = db.table("sessions").select("*").eq("id", body.session_id).execute()
     if not session_result.data:
         raise HTTPException(status_code=404, detail="Session not found")
-    subject = session_result.data[0]["subject"]
-    is_first_message = session_result.data[0]["title"] is None
+    session_row = session_result.data[0]
+    subject = session_row["subject"]
+    lesson_plan = session_row.get("lesson_plan")
+    level = session_row.get("level") or "intermediate"
 
-    # Fetch recent message history (last 20)
+    # -----------------------------------------------------------------------
+    # Phase-aware branch: use Gemini with per-phase context
+    # -----------------------------------------------------------------------
+    if lesson_plan and body.phase_index is not None:
+        system_prompt = _build_phase_prompt(lesson_plan, body.phase_index, level)
+
+        history_result = (
+            db.table("messages")
+            .select("role, content")
+            .eq("session_id", body.session_id)
+            .eq("phase_index", body.phase_index)
+            .order("created_at", desc=True)
+            .limit(20)
+            .execute()
+        )
+        history = list(reversed(history_result.data))
+
+        is_begin = body.content == "__begin__"
+
+        # Idempotent: if phase already has messages, ignore duplicate begin trigger
+        if is_begin and history:
+            return ChatResponse(id="", role="assistant", content="")
+
+        trigger = "Please begin the phase." if is_begin else body.content
+
+        raw_response = await call_gemini(
+            system_prompt=system_prompt,
+            history=history,
+            user_message=trigger,
+            max_tokens=300,
+        )
+
+        # Save user message only for real messages (not the begin trigger)
+        if not is_begin:
+            db.table("messages").insert({
+                "session_id": body.session_id,
+                "role": "user",
+                "content": body.content,
+                "phase_index": body.phase_index,
+            }).execute()
+
+        # Save assistant message
+        asst_result = db.table("messages").insert({
+            "session_id": body.session_id,
+            "role": "assistant",
+            "content": raw_response,
+            "phase_index": body.phase_index,
+        }).execute()
+        asst_row = asst_result.data[0]
+
+        # Detect phase completion signal
+        if "PHASE_UNDERSTOOD:" in raw_response:
+            statuses = list(session_row.get("phase_statuses") or [])
+            if body.phase_index < len(statuses):
+                statuses[body.phase_index] = {
+                    "understood": True,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            total_phases = len(lesson_plan.get("phases", []))
+            new_current = min(body.phase_index + 1, total_phases - 1)
+            is_complete = all(s.get("understood", False) for s in statuses)
+            db.table("sessions").update({
+                "phase_statuses": statuses,
+                "current_phase": new_current,
+                "is_complete": is_complete,
+            }).eq("id", body.session_id).execute()
+            print(f"[phase] Phase {body.phase_index} understood. is_complete={is_complete}")
+
+        return ChatResponse(
+            id=asst_row["id"],
+            role="assistant",
+            content=raw_response,
+        )
+
+    # -----------------------------------------------------------------------
+    # Legacy branch: free-form chat via OpenAI (unchanged)
+    # -----------------------------------------------------------------------
+    is_first_message = session_row.get("title") is None
+
     history_result = (
         db.table("messages")
         .select("role, content")
@@ -276,64 +449,39 @@ async def send_message(body: ChatRequest):
     )
     history = list(reversed(history_result.data))
 
-    # Build message list for GPT
     messages = [{"role": "system", "content": _get_system_prompt(subject)}]
     for msg in history:
         messages.append({"role": msg["role"], "content": msg["content"]})
     messages.append({"role": "user", "content": body.content})
 
-    # Call GPT
     completion = await openai.chat.completions.create(
         model=settings.openai_model,
         messages=messages,
     )
     raw_response = completion.choices[0].message.content or ""
 
-    # Parse viz_data out of response
     clean_response, viz_data = _parse_viz_data(raw_response)
     needs_artifact = _needs_artifact(body.content)
     print(f"[viz] viz_data={viz_data is not None}, needs_artifact={needs_artifact}, raw_len={len(raw_response)}")
 
-    # Run embeddings concurrently
-    emb_user, emb_asst = await asyncio.gather(
-        openai.embeddings.create(model="text-embedding-3-small", input=body.content),
-        openai.embeddings.create(model="text-embedding-3-small", input=clean_response),
-    )
-    user_embedding = emb_user.data[0].embedding
-    asst_embedding = emb_asst.data[0].embedding
-
-    # Generate artifact separately (if needed)
     artifact = None
     if needs_artifact:
         artifact = await _generate_artifact_html(openai, body.content)
 
-    # Save user message
-    db.table("messages").insert(
-        {
-            "session_id": body.session_id,
-            "role": "user",
-            "content": body.content,
-            "embedding": user_embedding,
-        }
-    ).execute()
+    db.table("messages").insert({
+        "session_id": body.session_id,
+        "role": "user",
+        "content": body.content,
+    }).execute()
 
-    # Save assistant message
-    asst_result = (
-        db.table("messages")
-        .insert(
-            {
-                "session_id": body.session_id,
-                "role": "assistant",
-                "content": clean_response,
-                "embedding": asst_embedding,
-                "artifact": artifact,
-            }
-        )
-        .execute()
-    )
+    asst_result = db.table("messages").insert({
+        "session_id": body.session_id,
+        "role": "assistant",
+        "content": clean_response,
+        "artifact": artifact,
+    }).execute()
     asst_row = asst_result.data[0]
 
-    # Generate session title from first message
     if is_first_message:
         try:
             title_completion = await openai.chat.completions.create(
@@ -352,8 +500,8 @@ async def send_message(body: ChatRequest):
             )
             title = (title_completion.choices[0].message.content or "").strip()
             if title:
-                result = db.table("sessions").update({"title": title}).eq("id", body.session_id).execute()
-                print(f"[title] Generated '{title}' for session {body.session_id}, result: {result.data}")
+                db.table("sessions").update({"title": title}).eq("id", body.session_id).execute()
+                print(f"[title] Generated '{title}' for session {body.session_id}")
         except Exception as e:
             print(f"[title] Generation failed for session {body.session_id}: {e}")
 
@@ -367,6 +515,76 @@ async def send_message(body: ChatRequest):
 
 
 # ---------------------------------------------------------------------------
+# Phase image
+# ---------------------------------------------------------------------------
+
+
+@router.post("/phases/{session_id}/{phase_index}/image")
+async def save_phase_image(session_id: str, phase_index: int, body: PhaseImageRequest):
+    db = get_supabase_client()
+    result = db.table("sessions").select("image_urls, lesson_plan").eq("id", session_id).execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Session not found")
+    row = result.data[0]
+    total = len((row.get("lesson_plan") or {}).get("phases", []))
+    if phase_index < 0 or phase_index >= total:
+        raise HTTPException(status_code=400, detail="Invalid phase_index")
+    image_urls = list(row.get("image_urls") or [None] * total)
+    while len(image_urls) < total:
+        image_urls.append(None)
+    image_urls[phase_index] = body.image_url
+    db.table("sessions").update({"image_urls": image_urls}).eq("id", session_id).execute()
+    return {"ok": True, "phase_index": phase_index, "image_url": body.image_url}
+
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+
+
+@router.get("/export/{session_id}", response_model=ExportResponse)
+async def get_export_data(session_id: str):
+    db = get_supabase_client()
+    sess_result = db.table("sessions").select("*").eq("id", session_id).execute()
+    if not sess_result.data:
+        raise HTTPException(status_code=404, detail="Session not found")
+    session_obj = _session_row_to_response(sess_result.data[0])
+
+    if not session_obj.lesson_plan:
+        raise HTTPException(status_code=400, detail="No lesson plan found for this session")
+
+    phases_data: list[ExportPhaseData] = []
+    for i, phase in enumerate(session_obj.lesson_plan.phases):
+        msgs_result = (
+            db.table("messages")
+            .select("role, content")
+            .eq("session_id", session_id)
+            .eq("phase_index", i)
+            .order("created_at")
+            .execute()
+        )
+        msgs = [{"role": m["role"], "content": m["content"]} for m in msgs_result.data]
+        status = (
+            session_obj.phase_statuses[i]
+            if i < len(session_obj.phase_statuses)
+            else PhaseStatus()
+        )
+        image_url = (
+            session_obj.image_urls[i]
+            if i < len(session_obj.image_urls)
+            else None
+        )
+        phases_data.append(ExportPhaseData(
+            phase=phase,
+            messages=msgs,
+            image_url=image_url,
+            status=status,
+        ))
+
+    return ExportResponse(session=session_obj, phases_data=phases_data)
+
+
+# ---------------------------------------------------------------------------
 # Notes
 # ---------------------------------------------------------------------------
 
@@ -376,7 +594,6 @@ async def generate_notes(session_id: str):
     db = get_supabase_client()
     openai = get_openai_client()
 
-    # Fetch all messages for context
     history_result = (
         db.table("messages")
         .select("role, content")
@@ -411,7 +628,6 @@ async def generate_notes(session_id: str):
     )
     notes_content = completion.choices[0].message.content or ""
 
-    # Save notes (replace existing for this session)
     db.table("notes").delete().eq("session_id", session_id).execute()
     note_result = (
         db.table("notes")

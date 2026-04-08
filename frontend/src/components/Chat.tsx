@@ -6,7 +6,8 @@ import ReactMarkdown from "react-markdown";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import { apiFetch } from "@/lib/api";
-import type { Message, Note, Session } from "@/types";
+import type { Message, Note, Session, SessionV2 } from "@/types";
+import PhaseIndicator from "@/components/PhaseIndicator";
 
 function normalizeMath(content: string): string {
   return content
@@ -16,6 +17,8 @@ function normalizeMath(content: string): string {
 
 interface Props {
   sessionId: string;
+  sessionData?: SessionV2;
+  onPhaseUnderstood?: (phaseIndex: number) => void;
 }
 
 const SIDEBAR_SUBJECTS = [
@@ -43,7 +46,7 @@ const SUBJECT_LABELS: Record<string, string> = {
   cs: "CS Tutor",
 };
 
-export default function Chat({ sessionId }: Props) {
+export default function Chat({ sessionId, sessionData, onPhaseUnderstood }: Props) {
   const router = useRouter();
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
@@ -56,10 +59,47 @@ export default function Chat({ sessionId }: Props) {
   const [currentSession, setCurrentSession] = useState<Session | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const msgRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const triggeredPhaseRef = useRef<number | null>(null);
 
   useEffect(() => {
     apiFetch<Message[]>(`/api/chat/${sessionId}`).then(setMessages).catch(console.error);
   }, [sessionId]);
+
+  // Auto-trigger phase opener when entering a new phase with no messages yet
+  useEffect(() => {
+    if (!sessionData?.lesson_plan) return;
+    const phase = sessionData.current_phase;
+    if (triggeredPhaseRef.current === phase) return;
+    const hasMessages = messages.some((m) => m.role === "assistant");
+    if (hasMessages) {
+      triggeredPhaseRef.current = phase;
+      return;
+    }
+    triggeredPhaseRef.current = phase;
+    triggerPhaseBegin(phase);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionData?.current_phase, messages]);
+
+  async function triggerPhaseBegin(phase: number) {
+    setLoading(true);
+    try {
+      const response = await apiFetch<Message>("/api/chat", {
+        method: "POST",
+        body: JSON.stringify({
+          session_id: sessionId,
+          content: "__begin__",
+          phase_index: phase,
+        }),
+      });
+      if (response.content) {
+        setMessages((prev) => [...prev, response]);
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  }
 
   useEffect(() => {
     apiFetch<Session[]>("/api/sessions")
@@ -99,11 +139,25 @@ export default function Chat({ sessionId }: Props) {
     const userMsg: Message = { id: crypto.randomUUID(), role: "user", content };
     setMessages((prev) => [...prev, userMsg]);
     try {
+      const body: Record<string, unknown> = { session_id: sessionId, content };
+      if (sessionData?.lesson_plan) {
+        body.phase_index = sessionData.current_phase;
+      }
       const response = await apiFetch<Message>("/api/chat", {
         method: "POST",
-        body: JSON.stringify({ session_id: sessionId, content }),
+        body: JSON.stringify(body),
       });
-      setMessages((prev) => [...prev, response]);
+
+      // Detect and strip PHASE_UNDERSTOOD signal
+      if (response.content.includes("PHASE_UNDERSTOOD:") && sessionData?.lesson_plan) {
+        response.content = response.content
+          .replace(/PHASE_UNDERSTOOD:[\s\S]*$/, "")
+          .trimEnd();
+        setMessages((prev) => [...prev, response]);
+        onPhaseUnderstood?.(sessionData.current_phase);
+      } else {
+        setMessages((prev) => [...prev, response]);
+      }
     } catch (err) {
       console.error(err);
     } finally {
@@ -232,16 +286,24 @@ export default function Chat({ sessionId }: Props) {
         <main className="flex-1 flex flex-col bg-[#101622]">
           {/* Header */}
           <header className="h-16 flex-shrink-0 border-b border-slate-800 flex items-center justify-between px-8 bg-slate-900/50 backdrop-blur-md">
-            <div className="flex items-center gap-4">
-              <div className="size-10 rounded-lg bg-blue-600/20 flex items-center justify-center text-blue-400">
+            <div className="flex items-center gap-4 min-w-0">
+              <div className="size-10 rounded-lg bg-blue-600/20 flex items-center justify-center text-blue-400 shrink-0">
                 <span className="material-symbols-outlined" style={{ fontSize: "22px" }}>{subjectIcon}</span>
               </div>
-              <div>
+              <div className="min-w-0">
                 <h2 className="font-bold text-white leading-tight">{subjectLabel}</h2>
-                <div className="flex items-center gap-1.5">
-                  <span className="size-2 rounded-full bg-emerald-500 inline-block"></span>
-                  <span className="text-[10px] text-slate-400 uppercase tracking-widest font-bold">AI Online</span>
-                </div>
+                {sessionData?.lesson_plan ? (
+                  <PhaseIndicator
+                    phases={sessionData.lesson_plan.phases}
+                    currentPhase={sessionData.current_phase}
+                    phaseStatuses={sessionData.phase_statuses}
+                  />
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <span className="size-2 rounded-full bg-emerald-500 inline-block"></span>
+                    <span className="text-[10px] text-slate-400 uppercase tracking-widest font-bold">AI Online</span>
+                  </div>
+                )}
               </div>
             </div>
             <div className="flex items-center gap-2">

@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     frontend_url: str = "http://localhost:3000"
     openai_api_key: str
     openai_model: str = "gpt-4.1-mini"
+    gemini_api_key: str
 
 
 settings = Settings()
